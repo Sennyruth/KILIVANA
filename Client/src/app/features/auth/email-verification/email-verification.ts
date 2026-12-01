@@ -36,7 +36,7 @@ export class EmailVerification {
   });
   protected readonly loading = this.auth.loading;
   protected readonly error = this.auth.error;
-  protected readonly challengeId = signal('');
+  protected readonly challengeId = signal(this.route.snapshot.queryParamMap.get('challengeId') ?? '');
   protected readonly resendCountdown = signal(0);
 
   protected requestCode(): void {

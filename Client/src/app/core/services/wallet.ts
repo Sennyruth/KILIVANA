@@ -1,11 +1,12 @@
 import { Injectable, inject } from '@angular/core';
 import { HttpErrorResponse } from '@angular/common/http';
-import { Observable, catchError, forkJoin, map, of, throwError } from 'rxjs';
+import { Observable, catchError, forkJoin, map, of, throwError, timeout } from 'rxjs';
 import { ApiEndpoints } from '../../shared/api.config';
 import { ApiResponse } from '../../shared/api-response';
 import { HttpService } from './http';
 
 export interface WalletSummary {
+  walletExists: boolean;
   pendingBalance: number;
   availableBalance: number;
   processingBalance: number;
@@ -29,17 +30,6 @@ export interface WalletTransaction {
   availableBalanceAfter: number;
   processingBalanceAfter: number;
   createdAt: string;
-}
-
-export interface PayoutAccount {
-  id: number;
-  payoutMethod: string;
-  accountName: string;
-  mpesaPhone: string | null;
-  maskedMpesaPhone: string | null;
-  isDefault: boolean;
-  verificationStatus: string;
-  verifiedAt: string | null;
 }
 
 export interface WithdrawalRecord {
@@ -67,16 +57,13 @@ export interface WithdrawalEligibility {
 export interface WalletDashboard {
   summary: WalletSummary;
   transactions: WalletTransaction[];
-  payoutAccounts: PayoutAccount[];
   withdrawals: WithdrawalRecord[];
   eligibility: WithdrawalEligibility;
 }
 
-export interface PayoutAccountRequest {
-  payoutMethod: 'MPESA';
-  accountName: string;
+export interface WithdrawalRequest {
+  amount: number;
   mpesaPhone: string;
-  isDefault: boolean;
 }
 
 @Injectable({ providedIn: 'root' })
@@ -87,33 +74,33 @@ export class WalletService {
     return forkJoin({
       summary: this.getOrDefault<WalletSummary>(ApiEndpoints.WALLET.SUMMARY, emptySummary()),
       transactions: this.getOrDefault<WalletTransaction[]>(ApiEndpoints.WALLET.TRANSACTIONS, []),
-      payoutAccounts: this.http.get<PayoutAccount[]>(ApiEndpoints.WALLET.PAYOUT_ACCOUNTS),
       withdrawals: this.http.get<WithdrawalRecord[]>(ApiEndpoints.WALLET.WITHDRAWALS),
       eligibility: this.getOrDefault<WithdrawalEligibility>(ApiEndpoints.WALLET.WITHDRAWAL_ELIGIBILITY, emptyEligibility()),
     }).pipe(
-      map(({ summary, transactions, payoutAccounts, withdrawals, eligibility }) => ({
-        summary: normalizeSummary(summary.data),
-        transactions: normalizeList(transactions.data, normalizeTransaction),
-        payoutAccounts: normalizeList(payoutAccounts.data, normalizePayoutAccount),
-        withdrawals: normalizeList(withdrawals.data, normalizeWithdrawal),
-        eligibility: normalizeEligibility(eligibility.data),
-      })),
-    );
-  }
-
-  addPayoutAccount(request: PayoutAccountRequest): Observable<PayoutAccount> {
-    return this.http.post<unknown>(ApiEndpoints.WALLET.CREATE_PAYOUT_ACCOUNT, request).pipe(
-      map((response) => {
-        if (!response.success || !response.data) throw new Error(response.message || 'Could not add the payout account.');
-        const account = normalizePayoutAccount(response.data);
-        if (!account) throw new Error('The backend returned an invalid payout account.');
-        return account;
+      timeout({ first: 30_000 }),
+      map(({ summary, transactions, withdrawals, eligibility }) => {
+        const summaryData = requireResponseData(summary, 'wallet summary');
+        const transactionData = requireResponseData(transactions, 'wallet transactions');
+        const withdrawalData = requireResponseData(withdrawals, 'withdrawal history');
+        const eligibilityData = requireResponseData(eligibility, 'withdrawal eligibility');
+        return {
+          summary: normalizeSummary(summaryData),
+          transactions: normalizeList(transactionData, normalizeTransaction),
+          withdrawals: normalizeList(withdrawalData, normalizeWithdrawal),
+          eligibility: normalizeEligibility(eligibilityData),
+        };
+      }),
+      catchError((cause: unknown) => {
+        if (cause instanceof Error && cause.name === 'TimeoutError') {
+          return throwError(() => new Error('Wallet data took too long to load. Check your connection and try again.'));
+        }
+        return throwError(() => cause);
       }),
     );
   }
 
-  requestWithdrawal(amount: number, payoutAccountId: number): Observable<WithdrawalRecord> {
-    return this.http.post<unknown>(ApiEndpoints.WALLET.CREATE_WITHDRAWAL, { amount, payoutAccountId }).pipe(
+  requestWithdrawal(request: WithdrawalRequest): Observable<WithdrawalRecord> {
+    return this.http.post<unknown>(ApiEndpoints.WALLET.CREATE_WITHDRAWAL, request).pipe(
       map((response) => {
         if (!response.success || !response.data) throw new Error(response.message || 'Could not submit the withdrawal request.');
         const payout = normalizeWithdrawal(response.data);
@@ -134,7 +121,7 @@ export class WalletService {
 }
 
 function emptySummary(): WalletSummary {
-  return { pendingBalance: 0, availableBalance: 0, processingBalance: 0, totalBalance: 0, totalPaid: 0, totalEarned: 0, status: 'ACTIVE', transactionCount: 0 };
+  return { walletExists: false, pendingBalance: 0, availableBalance: 0, processingBalance: 0, totalBalance: 0, totalPaid: 0, totalEarned: 0, status: 'ACTIVE', transactionCount: 0 };
 }
 
 function emptyEligibility(): WithdrawalEligibility {
@@ -142,27 +129,39 @@ function emptyEligibility(): WithdrawalEligibility {
 }
 
 function normalizeSummary(value: unknown): WalletSummary {
-  const source = asRecord(value);
+  const record = asRecord(value);
+  const source = asRecord(record['summary'] ?? record['wallet'] ?? value);
   return {
-    pendingBalance: numberValue(source['pendingBalance']),
-    availableBalance: numberValue(source['availableBalance']),
-    processingBalance: numberValue(source['processingBalance']),
-    totalBalance: numberValue(source['totalBalance']),
-    totalPaid: numberValue(source['totalPaid']),
-    totalEarned: numberValue(source['totalEarned']),
+    walletExists: source['walletExists'] !== false,
+    pendingBalance: numberValue(source['pendingBalance'] ?? source['pending_balance']),
+    availableBalance: numberValue(source['availableBalance'] ?? source['available_balance']),
+    processingBalance: numberValue(source['processingBalance'] ?? source['processing_balance']),
+    totalBalance: numberValue(source['totalBalance'] ?? source['total_balance']),
+    totalPaid: numberValue(source['totalPaid'] ?? source['total_paid']),
+    totalEarned: numberValue(source['totalEarned'] ?? source['total_earned']),
     status: stringValue(source['status']) || 'ACTIVE',
-    transactionCount: numberValue(source['transactionCount']),
+    transactionCount: numberValue(source['transactionCount'] ?? source['transaction_count']),
   };
+}
+
+function requireResponseData<T>(response: ApiResponse<T>, label: string): T {
+  if (!response.success) {
+    throw new Error(response.message || `The backend could not load ${label}.`);
+  }
+  if (response.data === null || response.data === undefined) {
+    throw new Error(`The backend returned no ${label} data.`);
+  }
+  return response.data;
 }
 
 function normalizeEligibility(value: unknown): WithdrawalEligibility {
   const source = asRecord(value);
   return {
-    available_balance: numberValue(source['available_balance']),
-    min_withdrawal: numberValue(source['min_withdrawal'], 100),
-    max_withdrawal: numberValue(source['max_withdrawal'], 70_000),
-    has_verified_account: source['has_verified_account'] === true,
-    can_withdraw: source['can_withdraw'] === true,
+    available_balance: numberValue(source['available_balance'] ?? source['availableBalance']),
+    min_withdrawal: numberValue(source['min_withdrawal'] ?? source['minWithdrawal'], 100),
+    max_withdrawal: numberValue(source['max_withdrawal'] ?? source['maxWithdrawal'], 70_000),
+    has_verified_account: source['has_verified_account'] === true || source['hasVerifiedAccount'] === true,
+    can_withdraw: source['can_withdraw'] === true || source['canWithdraw'] === true,
   };
 }
 
@@ -183,22 +182,6 @@ function normalizeTransaction(value: unknown): WalletTransaction | null {
     availableBalanceAfter: numberValue(source['availableBalanceAfter']),
     processingBalanceAfter: numberValue(source['processingBalanceAfter']),
     createdAt: stringValue(source['createdAt']),
-  };
-}
-
-function normalizePayoutAccount(value: unknown): PayoutAccount | null {
-  const source = asRecord(value);
-  const id = numberOrNull(source['id']);
-  if (id === null) return null;
-  return {
-    id,
-    payoutMethod: stringValue(source['payoutMethod']).toUpperCase(),
-    accountName: stringValue(source['accountName']),
-    mpesaPhone: nullableString(source['mpesaPhone']),
-    maskedMpesaPhone: nullableString(source['maskedMpesaPhone']),
-    isDefault: source['isDefault'] === true || source['default'] === true,
-    verificationStatus: stringValue(source['verificationStatus']).toUpperCase(),
-    verifiedAt: nullableString(source['verifiedAt']),
   };
 }
 

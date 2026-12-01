@@ -79,7 +79,13 @@ export class Register implements OnInit {
           this.notification.success('Account created. Verify your email to continue.');
           const returnUrl = this.safeReturnUrl();
           this.router.navigate(['/email-verification'], {
-            queryParams: { email, ...(returnUrl ? { returnUrl } : {}) },
+            queryParams: {
+              email,
+              ...(res.data.emailVerificationChallengeId
+                ? { challengeId: res.data.emailVerificationChallengeId }
+                : {}),
+              ...(returnUrl ? { returnUrl } : {}),
+            },
           });
         } else {
           this.notification.error(res.message || 'Registration failed');

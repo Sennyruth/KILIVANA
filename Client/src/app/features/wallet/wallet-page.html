@@ -17,7 +17,7 @@
   <section class="wallet__metrics" aria-label="Earnings summary">
     <article class="wallet-card">
       <div class="wallet-card__label">Available balance <span class="wallet-card__icon wallet-card__icon--green"><mat-icon>check</mat-icon></span></div>
-      <strong>{{ summary()?.availableBalance ?? 0 | currency:'KES':'symbol':'1.0-2' }}</strong><small>Ready for eligible withdrawal</small>
+      <strong>{{ summary()?.availableBalance ?? 0 | currency:'KES':'symbol':'1.0-2' }}</strong><small>{{ summary()?.walletExists === false ? 'Wallet activates after a seller sale is credited' : 'Ready for eligible withdrawal' }}</small>
     </article>
     <article class="wallet-card">
       <div class="wallet-card__label">Pending earnings <span class="wallet-card__icon wallet-card__icon--amber"><mat-icon>schedule</mat-icon></span></div>
@@ -38,18 +38,16 @@
       <div class="wallet-balance__top"><span>Available to withdraw</span><mat-icon aria-hidden="true">account_balance_wallet</mat-icon></div>
       <strong>{{ summary()?.availableBalance ?? 0 | currency:'KES':'symbol':'1.0-2' }}</strong>
       <div class="wallet-balance__bottom">
-        <div><span>Wallet status</span><b><mat-icon>verified_user</mat-icon> {{ summary()?.status || 'ACTIVE' }}</b></div>
+        <div><span>Wallet status</span><b><mat-icon>verified_user</mat-icon> {{ summary()?.walletExists === false ? 'NOT CREATED' : summary()?.status || 'ACTIVE' }}</b></div>
         <button type="button" class="wallet-balance__button" [disabled]="!canWithdraw()" (click)="openWithdrawalDialog()">
           Withdraw to M-Pesa <mat-icon>arrow_forward</mat-icon>
         </button>
       </div>
       <div class="wallet-balance__updated">
-        @if (pendingWithdrawal()) {
+        @if (summary()?.walletExists === false) {
+          Your wallet will be created automatically when a paid order is allocated to your listings.
+        } @else if (pendingWithdrawal()) {
           A withdrawal is already being processed.
-        } @else if (!defaultPayoutAccount()) {
-          Add a payout account to request a withdrawal.
-        } @else if (defaultPayoutAccount()?.verificationStatus !== 'VERIFIED') {
-          Your default M-Pesa account must be verified before withdrawal.
         } @else {
           Minimum {{ eligibility()?.min_withdrawal ?? 100 | currency:'KES':'symbol':'1.0-0' }} · Maximum {{ eligibility()?.max_withdrawal ?? 70000 | currency:'KES':'symbol':'1.0-0' }} per request
         }
@@ -67,27 +65,6 @@
     </aside>
   </section>
 
-  <section class="wallet-accounts" aria-labelledby="payout-account-title">
-    <div class="wallet-accounts__heading">
-      <div><h2 id="payout-account-title">Payout account</h2><p>Manage the account used for M-Pesa withdrawals.</p></div>
-      <button type="button" class="wallet__refresh" (click)="openPayoutAccountDialog()"><mat-icon>add</mat-icon> Add M-Pesa account</button>
-    </div>
-    @if (payoutAccounts().length === 0) {
-      <div class="wallet-accounts__empty"><mat-icon>phone_android</mat-icon><span>No payout account added yet.</span></div>
-    } @else {
-      <div class="wallet-accounts__list">
-        @for (account of payoutAccounts(); track account.id) {
-          <div class="wallet-account">
-            <span class="wallet-account__icon"><mat-icon>phone_android</mat-icon></span>
-            <div class="wallet-account__info"><strong>{{ account.accountName }}</strong><span>{{ account.payoutMethod === 'MPESA' ? 'M-Pesa' : account.payoutMethod }} · {{ accountLabel(account) }}</span></div>
-            @if (account.isDefault) { <span class="wallet-account__default">Default</span> }
-            <span [class]="statusClass(account.verificationStatus)">{{ account.verificationStatus || 'UNVERIFIED' }}</span>
-          </div>
-        }
-      </div>
-    }
-  </section>
-
   <section class="wallet-table" aria-labelledby="wallet-table-title">
     <div class="wallet-table__header">
       <div><h2 id="wallet-table-title">Wallet transactions</h2><p>Credits, releases, fees and withdrawals recorded in your wallet.</p></div>
@@ -99,7 +76,7 @@
     } @else if (error()) {
       <div class="wallet-state wallet-state--error" role="alert"><mat-icon>cloud_off</mat-icon><h3>Wallet activity could not be loaded</h3><p>{{ error() }}</p><button type="button" (click)="loadWallet()">Try again</button></div>
     } @else if (transactions().length === 0) {
-      <div class="wallet-state"><mat-icon>account_balance_wallet</mat-icon><h3>No wallet transactions yet</h3><p>Your earnings and withdrawals will appear here when recorded by the backend.</p></div>
+      <div class="wallet-state"><mat-icon>account_balance_wallet</mat-icon><h3>{{ summary()?.walletExists === false ? 'Wallet not created yet' : 'No wallet transactions yet' }}</h3><p>{{ summary()?.walletExists === false ? 'A seller wallet appears after a paid order is allocated to your listings.' : 'Your earnings and withdrawals will appear here' }}</p></div>
     } @else {
       <div class="wallet-table__scroll">
         <table>
@@ -149,20 +126,6 @@
     }
   </section>
 
-  @if (payoutAccountDialog()) {
-    <div class="wallet-modal-backdrop" (click)="closeDialogs()">
-      <section class="wallet-modal" role="dialog" aria-modal="true" aria-labelledby="payout-dialog-title" (click)="$event.stopPropagation()">
-        <button type="button" class="wallet-modal__close" aria-label="Close" (click)="closeDialogs()"><mat-icon>close</mat-icon></button>
-        <p class="wallet__eyebrow">PAYOUT DETAILS</p><h2 id="payout-dialog-title">Add M-Pesa account</h2>
-        <p class="wallet-modal__copy">Enter the Safaricom number that should receive seller withdrawals. New payout accounts need verification before they can be used.</p>
-        <label for="payout-account-name">Account name</label><input class="wallet-modal__field" id="payout-account-name" autocomplete="name" [value]="accountName()" (input)="setAccountName($event)" />
-        <label for="payout-phone">M-Pesa number</label><input class="wallet-modal__field" id="payout-phone" type="tel" autocomplete="tel" placeholder="07xx xxx xxx or 2547xxxxxxxx" [value]="mpesaPhone()" (input)="setMpesaPhone($event)" />
-        @if (actionError()) { <p class="wallet-modal__error" role="alert">{{ actionError() }}</p> }
-        <button type="button" class="wallet-modal__primary" [disabled]="submittingAccount()" (click)="savePayoutAccount()">{{ submittingAccount() ? 'Saving…' : 'Save payout account' }}</button>
-      </section>
-    </div>
-  }
-
   @if (withdrawalDialog()) {
     <div class="wallet-modal-backdrop" (click)="closeDialogs()">
       <section class="wallet-modal" role="dialog" aria-modal="true" aria-labelledby="withdraw-title" (click)="$event.stopPropagation()">
@@ -170,15 +133,18 @@
         @if (withdrawalStage() === 'form') {
           <p class="wallet__eyebrow">WITHDRAWAL</p><h2 id="withdraw-title">Withdraw to M-Pesa</h2>
           <p class="wallet-modal__copy">Available balance: <b>{{ summary()?.availableBalance ?? 0 | currency:'KES':'symbol':'1.2-2' }}</b></p>
-          <div class="wallet-modal__account"><mat-icon>phone_android</mat-icon><span>{{ defaultPayoutAccount()?.accountName }} · {{ defaultPayoutAccount() ? accountLabel(defaultPayoutAccount()!) : '' }}</span></div>
+          <label for="withdraw-phone">M-Pesa phone number</label><input class="wallet-modal__field" id="withdraw-phone" type="tel" autocomplete="tel" placeholder="07xx xxx xxx" [value]="mpesaPhone()" (input)="setMpesaPhone($event)" (blur)="markPhoneTouched()" />
+          <p class="wallet-modal__fine">Enter the Safaricom number that should receive this withdrawal.</p>
+          @if (showMpesaPhoneError()) { <p class="wallet-modal__error" role="alert">Enter a valid Safaricom number, such as 0712345678.</p> }
           <label for="withdraw-amount">Amount (KES)</label><div class="wallet-modal__input"><span>KSh</span><input id="withdraw-amount" type="number" min="{{ eligibility()?.min_withdrawal ?? 100 }}" [max]="summary()?.availableBalance ?? 0" [value]="withdrawalAmount()" (input)="setWithdrawalAmount($event)" placeholder="Enter amount" /></div>
+          @if (withdrawalAmountError()) { <p class="wallet-modal__error" role="alert">{{ withdrawalAmountError() }}</p> }
           <p class="wallet-modal__fine">Minimum {{ eligibility()?.min_withdrawal ?? 100 | currency:'KES':'symbol':'1.0-0' }} · Maximum {{ eligibility()?.max_withdrawal ?? 70000 | currency:'KES':'symbol':'1.0-0' }} per request</p>
           @if (actionError()) { <p class="wallet-modal__error" role="alert">{{ actionError() }}</p> }
-          <button type="button" class="wallet-modal__primary" [disabled]="!validWithdrawalAmount()" (click)="reviewWithdrawal()">Review withdrawal <mat-icon>arrow_forward</mat-icon></button>
+          <button type="button" class="wallet-modal__primary" [disabled]="!validWithdrawalAmount() || !validMpesaPhone()" (click)="reviewWithdrawal()">Review withdrawal <mat-icon>arrow_forward</mat-icon></button>
         } @else if (withdrawalStage() === 'review') {
           <p class="wallet__eyebrow">FINAL CHECK</p><h2 id="withdraw-title">Confirm withdrawal</h2>
           <p class="wallet-modal__copy">The backend will create a withdrawal request for approval. M-Pesa payment happens after the request is approved and processed.</p>
-          <dl class="wallet-modal__summary"><div><dt>Amount</dt><dd>{{ withdrawalAmount() | currency:'KES':'symbol':'1.2-2' }}</dd></div><div><dt>Destination</dt><dd>{{ defaultPayoutAccount()?.maskedMpesaPhone || defaultPayoutAccount()?.mpesaPhone }}</dd></div><div><dt>Account status</dt><dd>{{ defaultPayoutAccount()?.verificationStatus }}</dd></div></dl>
+          <dl class="wallet-modal__summary"><div><dt>Amount</dt><dd>{{ withdrawalAmount() | currency:'KES':'symbol':'1.2-2' }}</dd></div><div><dt>Destination</dt><dd>{{ normalizedMpesaPhone() }}</dd></div></dl>
           @if (actionError()) { <p class="wallet-modal__error" role="alert">{{ actionError() }}</p> }
           <button type="button" class="wallet-modal__primary" [disabled]="submittingWithdrawal()" (click)="submitWithdrawal()">{{ submittingWithdrawal() ? 'Submitting…' : 'Submit withdrawal request' }}</button>
           <button type="button" class="wallet-modal__cancel" (click)="withdrawalStage.set('form')">Back</button>

@@ -3,7 +3,6 @@ import { Component, OnInit, computed, inject, signal } from '@angular/core';
 import { MatIconModule } from '@angular/material/icon';
 import { Auth } from '../../core/services/auth';
 import {
-  PayoutAccount,
   WalletDashboard,
   WalletService,
   WalletTransaction,
@@ -26,36 +25,47 @@ export class WalletPage implements OnInit {
   protected readonly actionMessage = signal<string | null>(null);
   protected readonly dashboard = signal<WalletDashboard | null>(null);
   protected readonly selectedTransaction = signal<WalletTransaction | null>(null);
-  protected readonly payoutAccountDialog = signal(false);
   protected readonly withdrawalDialog = signal(false);
   protected readonly withdrawalStage = signal<'form' | 'review' | 'submitted'>('form');
-  protected readonly accountName = signal('');
   protected readonly mpesaPhone = signal('');
+  protected readonly phoneTouched = signal(false);
   protected readonly withdrawalAmount = signal('');
-  protected readonly submittingAccount = signal(false);
   protected readonly submittingWithdrawal = signal(false);
   protected readonly actionError = signal<string | null>(null);
 
   protected readonly summary = computed(() => this.dashboard()?.summary ?? null);
   protected readonly transactions = computed(() => [...(this.dashboard()?.transactions ?? [])]
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)));
-  protected readonly payoutAccounts = computed(() => this.dashboard()?.payoutAccounts ?? []);
   protected readonly withdrawals = computed(() => [...(this.dashboard()?.withdrawals ?? [])]
     .sort((a, b) => Date.parse(b.createdAt) - Date.parse(a.createdAt)));
   protected readonly eligibility = computed(() => this.dashboard()?.eligibility ?? null);
-  protected readonly defaultPayoutAccount = computed(() => this.payoutAccounts().find((account) => account.isDefault) ?? null);
   protected readonly pendingWithdrawal = computed(() => this.withdrawals().some((payout) =>
     ['PENDING', 'APPROVED', 'PROCESSING'].includes(payout.status),
   ));
   protected readonly canWithdraw = computed(() => {
     const summary = this.summary();
     const eligibility = this.eligibility();
-    const account = this.defaultPayoutAccount();
-    return !!summary && !!eligibility && !!account
+    return !!summary && !!eligibility
       && eligibility.can_withdraw
-      && account.verificationStatus === 'VERIFIED'
       && !this.pendingWithdrawal()
-      && summary.availableBalance >= eligibility.min_withdrawal;
+      && Math.min(summary.availableBalance, eligibility.available_balance) >= eligibility.min_withdrawal;
+  });
+  protected readonly validMpesaPhone = computed(() =>
+    /^254(?:7\d{8}|1\d{8}|11\d{7})$/.test(normalizeMpesaPhone(this.mpesaPhone())),
+  );
+  protected readonly normalizedMpesaPhone = computed(() => normalizeMpesaPhone(this.mpesaPhone()));
+  protected readonly showMpesaPhoneError = computed(() => this.phoneTouched() && !this.validMpesaPhone());
+  protected readonly withdrawalAmountError = computed(() => {
+    const raw = this.withdrawalAmount();
+    if (!raw) return null;
+    const amount = Number(raw);
+    const eligibility = this.eligibility();
+    const summary = this.summary();
+    if (!Number.isFinite(amount)) return 'Enter a valid withdrawal amount.';
+    if (eligibility && amount < eligibility.min_withdrawal) return `Minimum withdrawal is KES ${eligibility.min_withdrawal}.`;
+    if (eligibility && amount > eligibility.max_withdrawal) return `Maximum withdrawal is KES ${eligibility.max_withdrawal}.`;
+    if (summary && amount > summary.availableBalance) return 'The amount exceeds your available balance.';
+    return null;
   });
   protected readonly validWithdrawalAmount = computed(() => {
     const amount = Number(this.withdrawalAmount());
@@ -86,59 +96,33 @@ export class WalletPage implements OnInit {
     });
   }
 
-  protected openPayoutAccountDialog(): void {
-    this.accountName.set(this.auth.user()?.name ?? '');
-    this.mpesaPhone.set('');
-    this.actionError.set(null);
-    this.payoutAccountDialog.set(true);
-  }
-
-  protected savePayoutAccount(): void {
-    const name = this.accountName().trim();
-    const phone = normalizeMpesaPhone(this.mpesaPhone());
-    if (!name) {
-      this.actionError.set('Enter the name registered to the M-Pesa account.');
-      return;
-    }
-    if (!/^254(?:7\d{8}|1\d{8}|11\d{7})$/.test(phone)) {
-      this.actionError.set('Enter a valid Safaricom number, such as 254712345678.');
-      return;
-    }
-
-    this.submittingAccount.set(true);
-    this.actionError.set(null);
-    this.walletService.addPayoutAccount({ payoutMethod: 'MPESA', accountName: name, mpesaPhone: phone, isDefault: true }).subscribe({
-      next: () => {
-        this.submittingAccount.set(false);
-        this.payoutAccountDialog.set(false);
-        this.actionMessage.set('Payout account added. It must be verified before it can be used for withdrawals.');
-        this.loadWallet();
-      },
-      error: (cause: unknown) => {
-        this.submittingAccount.set(false);
-        this.actionError.set(errorMessage(cause, 'Could not add the payout account.'));
-      },
-    });
-  }
-
   protected openWithdrawalDialog(): void {
     if (!this.canWithdraw()) return;
     this.withdrawalStage.set('form');
     this.withdrawalAmount.set('');
+    this.mpesaPhone.set('');
+    this.phoneTouched.set(false);
     this.actionError.set(null);
     this.withdrawalDialog.set(true);
   }
 
   protected reviewWithdrawal(): void {
+    if (!this.validMpesaPhone()) {
+      this.actionError.set('Enter a valid Safaricom number, such as 0712345678.');
+      return;
+    }
     if (this.validWithdrawalAmount()) this.withdrawalStage.set('review');
   }
 
   protected submitWithdrawal(): void {
-    const account = this.defaultPayoutAccount();
-    if (!account || !this.canWithdraw() || !this.validWithdrawalAmount()) return;
+    if (!this.canWithdraw() || !this.validWithdrawalAmount()) return;
+    if (!this.validMpesaPhone()) return;
     this.submittingWithdrawal.set(true);
     this.actionError.set(null);
-    this.walletService.requestWithdrawal(Number(this.withdrawalAmount()), account.id).subscribe({
+    this.walletService.requestWithdrawal({
+      amount: Number(this.withdrawalAmount()),
+      mpesaPhone: normalizeMpesaPhone(this.mpesaPhone()),
+    }).subscribe({
       next: (payout) => {
         this.submittingWithdrawal.set(false);
         this.withdrawalStage.set('submitted');
@@ -153,21 +137,22 @@ export class WalletPage implements OnInit {
   }
 
   protected closeDialogs(): void {
-    this.payoutAccountDialog.set(false);
     this.withdrawalDialog.set(false);
     this.actionError.set(null);
   }
 
-  protected setAccountName(event: Event): void {
-    this.accountName.set((event.target as HTMLInputElement).value);
-  }
-
   protected setMpesaPhone(event: Event): void {
     this.mpesaPhone.set((event.target as HTMLInputElement).value);
+    this.actionError.set(null);
+  }
+
+  protected markPhoneTouched(): void {
+    this.phoneTouched.set(true);
   }
 
   protected setWithdrawalAmount(event: Event): void {
     this.withdrawalAmount.set((event.target as HTMLInputElement).value);
+    this.actionError.set(null);
   }
 
   protected transactionLabel(transaction: WalletTransaction): string {
@@ -204,10 +189,6 @@ export class WalletPage implements OnInit {
     return 'wallet-status wallet-status--blue';
   }
 
-  protected accountLabel(account: PayoutAccount): string {
-    return account.maskedMpesaPhone || account.mpesaPhone || account.accountName;
-  }
-
   protected showTransaction(transaction: WalletTransaction): void {
     this.selectedTransaction.set(transaction);
   }
@@ -226,8 +207,25 @@ function normalizeMpesaPhone(value: string): string {
 
 function errorMessage(cause: unknown, fallback: string): string {
   if (cause && typeof cause === 'object' && 'error' in cause) {
-    const response = (cause as { error?: { message?: string } }).error;
-    if (response?.message) return response.message;
+    const response = (cause as { error?: unknown }).error;
+    if (typeof response === 'string' && response.trim()) return response;
+    if (response && typeof response === 'object') {
+      const body = response as Record<string, unknown>;
+      const detail = body['error'] && typeof body['error'] === 'object'
+        ? body['error'] as Record<string, unknown>
+        : null;
+      for (const message of [body['message'], detail?.['message'], detail?.['details']]) {
+        if (typeof message === 'string' && message.trim()) return message;
+      }
+      const validation = body['errors'] ?? detail?.['errors'];
+      if (Array.isArray(validation)) return validation.map(String).filter(Boolean).join(' ');
+      if (validation && typeof validation === 'object') {
+        const messages = Object.entries(validation as Record<string, unknown>)
+          .map(([field, message]) => `${field}: ${Array.isArray(message) ? message.join(', ') : String(message)}`)
+          .filter(Boolean);
+        if (messages.length) return messages.join(' ');
+      }
+    }
   }
   if (cause instanceof Error) return cause.message;
   return fallback;

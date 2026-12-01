@@ -33,6 +33,7 @@ export interface UserResponse {
   status: UserStatus;
   verificationStatus: VerificationStatus;
   emailVerified: boolean;
+  emailVerificationChallengeId?: string | null;
   createdAt: string;
 }
 
